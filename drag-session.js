@@ -28,6 +28,7 @@ class DragSession {
     #snappers = [];
 
     #cancelled = false;
+    #unmanagingId = 0;
     #restarts = 0;
     #pendingRestartId = 0;
     #activationPollerId = 0;
@@ -41,7 +42,7 @@ class DragSession {
      * corrupt in-flight state.
      */
     constructor({ window, layoutFor, options }) {
-        this.#window = window;
+        this.#setWindow(window);
         this.#layoutFor = layoutFor;
         this.#options = options;
 
@@ -55,7 +56,7 @@ class DragSession {
 
     // A grab-begin fired while we're alive — that's our own restart landing.
     onGrabRestart(window) {
-        this.#window = window;
+        this.#setWindow(window);
     }
 
     // Called on grab-op-end. Returns true if we've scheduled a restart
@@ -86,10 +87,26 @@ class DragSession {
             snapper.destroy();
         }
         this.#snappers = [];
-        this.#window = null;
+        this.#setWindow(null);
     }
 
     // ---------------- private ----------------
+
+    // Muffin aborts when it gets a window that it has unmanaged, for
+    // example for a new grab or a resize. Thus stop the session when the
+    // window closes during the drag. A pending restart then ends the
+    // session, because it finds no window.
+    #setWindow(window) {
+        if (this.#unmanagingId) this.#window.disconnect(this.#unmanagingId);
+        this.#unmanagingId = 0;
+        this.#window = window;
+        if (!window) return;
+
+        this.#unmanagingId = window.connect('unmanaging', () => {
+            this.#cancelled = true;
+            this.#setWindow(null);
+        });
+    }
 
     #buildSnapper(monitorIdx) {
         const o = this.#options;
