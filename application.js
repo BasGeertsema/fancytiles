@@ -1,3 +1,4 @@
+const Cinnamon = imports.gi.Cinnamon;
 const Clutter = imports.gi.Clutter;
 const Main = imports.ui.main;
 const Meta = imports.gi.Meta;
@@ -53,6 +54,15 @@ const LayoutOf2x3 = new LayoutNode(0, [
         new LayoutNode(-1 / 3), new LayoutNode(-2 / 3), new LayoutNode(0)
     ])
 ]);
+
+// Since Cinnamon 6.8 hotkeys only fire in the action modes they were
+// registered for, and Main.pushModal() switches to SYSTEM_MODAL by default.
+// The editor hotkey must also work while the (modal) editor is open,
+// otherwise the editor can never be closed again. Older Cinnamon versions
+// have no action modes and ignore the extra argument.
+const HotkeyAllowedModes = Cinnamon.ActionMode
+    ? Cinnamon.ActionMode.NORMAL | Cinnamon.ActionMode.POPUP | Cinnamon.ActionMode.SYSTEM_MODAL
+    : undefined;
 
 function getFocusedDisplay() {
     let focusWindow = global.display.focus_window;
@@ -182,7 +192,12 @@ class Application {
 
     #enableHotkey() {
         this.#disableHotkey();
-        Main.keybindingManager.addHotKey('fancytiles', this.#settings.settingsData.hotkey.value, this.#toggleEditor.bind(this));
+        Main.keybindingManager.addHotKey(
+            'fancytiles',
+            this.#settings.settingsData.hotkey.value,
+            this.#toggleEditor.bind(this),
+            undefined, // default flags
+            HotkeyAllowedModes);
     }
 
     #saveLayouts() {
@@ -198,6 +213,11 @@ class Application {
     #toggleEditor() {
         if (this.#gridEditor) {
             this.#closeEditor();
+        } else if (Main.modalCount > 0) {
+            // the hotkey is also allowed in modal mode (so it can close the
+            // editor), but do not open the editor on top of another modal
+            // dialog such as expo, alt-tab or a popup menu
+            return;
         } else {
             this.#openEditor();
         }
@@ -236,14 +256,21 @@ class Application {
 
         const showGuideLines = this.#settings.settingsData.showGuideLines.value;
 
-        this.#gridEditor = new GridEditor(
-            displayIdx,
-            layout,
-            this.#colors,
-            this.#closeEditor.bind(this),
-            this.#presets,
-            showGuideLines
-        );
+        try {
+            this.#gridEditor = new GridEditor(
+                displayIdx,
+                layout,
+                this.#colors,
+                this.#closeEditor.bind(this),
+                this.#presets,
+                showGuideLines
+            );
+        } catch (e) {
+            // GridEditor cleans up after itself (including the modal grab)
+            // when its construction fails, so the desktop stays usable
+            global.logError(`fancytiles: could not open the layout editor: ${e}\n${e.stack}`);
+            this.#gridEditor = null;
+        }
     }
 
     #closeEditor() {
