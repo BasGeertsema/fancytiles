@@ -6,7 +6,7 @@ const St = imports.gi.St;
 
 const { drawLayout } = require('./drawing');
 const { getUsableScreenArea } = require('./window-utils');
-const { PreviewSplitOperation, ResizeOperation, MarginsOperation, PresetShortcutOperation } = require('./node_tree');
+const { LayoutNode, PreviewSplitOperation, ResizeOperation, MarginsOperation, PresetShortcutOperation } = require('./node_tree');
 
 // the grid editor presents the user with a visual way of
 // editing the layout tree. the user can resize layout regions (move dividers),
@@ -40,6 +40,9 @@ class GridEditor {
     // whether to show guide lines when splitting
     #showGuideLines;
 
+    // whether we currently hold the modal grab
+    #isModal = false;
+
     // operations on the layout tree
     #marginsOperation;
     #previewOperation;
@@ -57,39 +60,55 @@ class GridEditor {
         // get the working area to occupy as a grid editor   
         // and resize the layout to fit the work area
         this.#workArea = getUsableScreenArea(this.#displayIdx);
-        this.#layoutTree.calculateRects(this.#workArea.x, this.#workArea.y, this.#workArea.width, this.#workArea.height);
+        if (!this.#workArea) {
+            throw new Error(`no usable screen area for display ${this.#displayIdx}`);
+        }
 
-        // create a modal background with the drawing area as only child
-        // the drawing area shows the layout tree visually
-        this.#drawingArea = this.#createDrawingArea();
-        this.#modalBackground = this.#createModalBackground(this.#workArea, this.#drawingArea);
-        Main.pushModal(this.#modalBackground);
-        Main.uiGroup.add_actor(this.#modalBackground);
+        try {
+            this.#layoutTree.calculateRects(this.#workArea.x, this.#workArea.y, this.#workArea.width, this.#workArea.height);
 
-        // the info dialog shows the keyboard shortcuts
-        this.#infoDialog = this.#createInfoDialog();
+            // create a modal background with the drawing area as only child
+            // the drawing area shows the layout tree visually
+            this.#drawingArea = this.#createDrawingArea();
+            this.#modalBackground = this.#createModalBackground(this.#workArea, this.#drawingArea);
+            Main.uiGroup.add_actor(this.#modalBackground);
 
-        // the load preset dialog allows the user to load a preset
-        this.#loadPresetDialog = this.#createLoadPresetDialog();
-        this.#loadPresetDialog.hide();
-        Main.uiGroup.add_actor(this.#loadPresetDialog);
+            // the info dialog shows the keyboard shortcuts
+            this.#infoDialog = this.#createInfoDialog();
 
-        // the save preset dialog allows the user to save a preset
-        this.#savePresetDialog = this.#createSavePresetDialog();
-        this.#savePresetDialog.hide();
-        Main.uiGroup.add_actor(this.#savePresetDialog);
+            // the load preset dialog allows the user to load a preset
+            this.#loadPresetDialog = this.#createLoadPresetDialog();
+            this.#loadPresetDialog.hide();
+            Main.uiGroup.add_actor(this.#loadPresetDialog);
 
-        // get the themed color for the preset sequence number, that 
-        // should give enough contrast with the themed snapping regions
-        this.#presetTextColor = this.#loadPresetDialog.get_theme_node().get_foreground_color();
+            // the save preset dialog allows the user to save a preset
+            this.#savePresetDialog = this.#createSavePresetDialog();
+            this.#savePresetDialog.hide();
+            Main.uiGroup.add_actor(this.#savePresetDialog);
 
-        // the operations to do when in the grid editor
-        this.#previewOperation = new PreviewSplitOperation(this.#layoutTree, this.#workArea.width, this.#workArea.height, this.#showGuideLines);
-        this.#resizeOperation = new ResizeOperation(this.#layoutTree, this.#workArea.width, this.#workArea.height);
-        this.#marginsOperation = new MarginsOperation(this.#layoutTree);
-        this.#presetShortcutOperation = new PresetShortcutOperation(this.#layoutTree, this.#presets, this.#usePreset.bind(this));
+            // get the themed color for the preset sequence number, that
+            // should give enough contrast with the themed snapping regions
+            this.#presetTextColor = this.#loadPresetDialog.get_theme_node().get_foreground_color();
 
-        this.#setupKeyBindings();
+            // the operations to do when in the grid editor
+            this.#previewOperation = new PreviewSplitOperation(this.#layoutTree, this.#workArea.width, this.#workArea.height, this.#showGuideLines);
+            this.#resizeOperation = new ResizeOperation(this.#layoutTree, this.#workArea.width, this.#workArea.height);
+            this.#marginsOperation = new MarginsOperation(this.#layoutTree);
+            this.#presetShortcutOperation = new PresetShortcutOperation(this.#layoutTree, this.#presets, this.#usePreset.bind(this));
+
+            // grab the input only after everything is set up, so that a
+            // failure above can never leave the desktop stuck in a modal
+            // grab. onDismiss lets Cinnamon (e.g. the screensaver) release
+            // the grab cleanly.
+            if (!Main.pushModal(this.#modalBackground, undefined, undefined, undefined, () => this.#onClose(this))) {
+                throw new Error('could not acquire the modal grab');
+            }
+            this.#isModal = true;
+            this.#modalBackground.grab_key_focus();
+        } catch (e) {
+            this.destroy();
+            throw e;
+        }
     }
 
     #createDrawingArea() {
@@ -282,15 +301,25 @@ class GridEditor {
         return dialog;
     }
 
+    // safe to call multiple times and on a partially constructed editor
     destroy() {
-        // Pop modal mode
-        Main.popModal(this.#modalBackground);
+        // release the modal grab first, so that even if anything below
+        // fails the desktop stays usable
+        if (this.#isModal) {
+            this.#isModal = false;
+            try {
+                Main.popModal(this.#modalBackground);
+            } catch (e) {
+                global.logError(`fancytiles: failed to pop modal: ${e}`);
+            }
+        }
 
-        // Remove from UI
-        Main.uiGroup.remove_actor(this.#loadPresetDialog);
-        Main.uiGroup.remove_actor(this.#savePresetDialog);
-        Main.uiGroup.remove_actor(this.#infoDialog);
-        Main.uiGroup.remove_actor(this.#modalBackground);
+        // destroying the actors also removes them from the UI
+        for (const actor of [this.#loadPresetDialog, this.#savePresetDialog, this.#infoDialog, this.#modalBackground]) {
+            if (actor) {
+                actor.destroy();
+            }
+        }
 
         this.#modalBackground = null;
         this.#drawingArea = null;
@@ -298,21 +327,7 @@ class GridEditor {
         this.#loadPresetDialog = null;
         this.#infoDialog = null;
         this.#savePresetDialog = null;
-
-        // Clean up key bindings
-        this.#removeKeyBindings();
-    }
-
-    #setupKeyBindings() {
-        Main.keybindingManager.addHotKey('fancytiles-close', 'Escape', this.#onEscapePressed.bind(this));
-    }
-
-    #removeKeyBindings() {
-        Main.keybindingManager.removeHotKey('fancytiles-close');
-    }
-
-    #onEscapePressed() {
-        this.#onClose(this);
+        this.#presetAreas = [];
     }
 
     #onRepaintPreset(area) {
@@ -455,6 +470,12 @@ class GridEditor {
     #onKeyPress(actor, event) {
         let [x, y, state] = global.get_pointer();
         const key = event.get_key_symbol();
+        if (key === Clutter.KEY_Escape) {
+            // handled here instead of with a global hotkey, because global
+            // hotkeys are not delivered while the editor is modal
+            this.#onClose(this);
+            return Clutter.EVENT_STOP;
+        }
         if (key === Clutter.KEY_space) {
             this.#savePresetDialog.hide();
             this.#loadPresetDialog.show();
